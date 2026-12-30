@@ -2,6 +2,9 @@
 
 namespace SqsConsumer;
 
+use Aws\CommandInterface;
+use Aws\Result;
+use GuzzleHttp\Promise\Create;
 use Illuminate\Container\Container;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -375,5 +378,41 @@ class SqsConsumerTest extends TestCase
             putenv($previous[0] === false ? 'AWS_ACCESS_KEY_ID' : "AWS_ACCESS_KEY_ID={$previous[0]}");
             putenv($previous[1] === false ? 'AWS_SECRET_ACCESS_KEY' : "AWS_SECRET_ACCESS_KEY={$previous[1]}");
         }
+    }
+
+    private function polledByTheWorkCommand(array $connection, array $options = []): array
+    {
+        $polled = [];
+        $this->app['config']->set('sqs-consumer', [
+            'queues' => ['one', 'two'], 'handlers' => [], 'default-handler' => 'job-default',
+        ]);
+        $this->app['config']->set('queue.connections.sqs-consumer', $connection + [
+            'driver' => 'sqs-consumer', 'key' => 'k', 'secret' => 's', 'region' => 'eu-west-1',
+            'prefix' => 'https://sqs.eu-west-1.amazonaws.com/1',
+            'handler' => function (CommandInterface $command) use (&$polled) {
+                $polled[] = basename($command['QueueUrl']);
+
+                return Create::promiseFor(new Result([]));
+            },
+        ]);
+
+        $this->artisan('queue:work', ['connection' => 'sqs-consumer', '--once' => true, '--sleep' => 0] + $options)->run();
+
+        return $polled;
+    }
+
+    public function testAConnectionWithoutAQueuePollsTheList()
+    {
+        $this->assertSame(['one', 'two'], $this->polledByTheWorkCommand([]));
+    }
+
+    public function testAConnectionWithoutAQueueHonoursTheQueueOption()
+    {
+        $this->assertSame(['one'], $this->polledByTheWorkCommand([], ['--queue' => 'one']));
+    }
+
+    public function testAConnectionWithAQueueStillPollsTheList()
+    {
+        $this->assertSame(['one', 'two'], $this->polledByTheWorkCommand(['queue' => 'one']));
     }
 }

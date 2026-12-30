@@ -74,11 +74,12 @@ Add sqs-consumer connection to your config/queue.php, eg:
             'key'    => env('AWS_KEY', ''),
             'secret' => env('AWS_SECRET', ''),
             'prefix' => 'https://sqs.ea-northheast-1.amazonaws.com/123456/',
-            'queue'  => 'queue-sqs-name-example',
             'region' => 'ea-northheast-1',
         ],
         ...
 ```
+
+The queues to consume come from the `queues` list in `config/sqs-consumer.php`, each with its own handler.
 
 Keep your application's default queue connection as it is (do not set `QUEUE_CONNECTION=sqs-consumer`) and run a
 worker for this connection:
@@ -98,7 +99,7 @@ Optional keys on a `sqs-consumer` connection in `config/queue.php`:
 ```php
 'orders' => [
     'driver' => 'sqs-consumer',
-    // key, secret, prefix, queue, region ...
+    // key, secret, prefix, region ...
     'wait_time' => 20,             // long poll seconds (WaitTimeSeconds, 0-20)
     'visibility_timeout' => 900,   // seconds a received message stays hidden (0-43200)
     'queues' => ['orders.fifo'],   // overrides sqs-consumer.queues for this connection
@@ -123,14 +124,17 @@ Only the last queue polled in each pass waits `wait_time` seconds; the others ar
 rotation position lives in the worker process, so `queue:work --once` and `queue:listen` always restart at the
 first queue.
 
-The list is used when the worker asks for the connection's own `queue` value, which is what happens without
-`--queue`; passing that same value with `--queue` is indistinguishable from omitting the flag. Any other name polls
-only that queue. For priority, use `--queue=high,low`, with names that are not the connection's `queue` value; each
-empty queue may then hold the worker for up to `wait_time` seconds. To poll only the connection's own queue while a
-global list exists, set `'queues' => []` on the connection.
+`queue:work sqs-consumer` polls the whole list. `queue:work sqs-consumer --queue=orders` polls only that queue, and
+`--queue=high,low` polls those two in priority order; each empty queue may then hold the worker for up to `wait_time`
+seconds.
 
-Keep a single name in the connection's `queue` when you use a list. The worker splits a comma-separated value such as
-`'a,b'` and asks for each name on its own, so only those queues are polled and the list is not used.
+The connection's `queue` key is optional and only needed to consume a single queue without a list (empty
+`sqs-consumer.queues`, or `'queues' => []` on the connection). If you set it together with a list:
+
+- The list still wins. `--queue` with that same name also polls the list, because Laravel's worker sends that name when
+  `--queue` is omitted. Without a `queue` key, the same applies to the name `default`.
+- Use a single name. The worker splits `'a,b'` and asks for each name on its own, so only those queues are polled and
+  the list is not used.
 
 Run one `queue:work <connection>` per connection to consume queues in parallel. To let SQS move a
 message to its dead-letter queue after `maxReceiveCount`, run the worker with `--tries=0`, so Laravel

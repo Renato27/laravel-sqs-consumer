@@ -30,6 +30,7 @@ Check these before upgrading:
 
 ### Added
 
+- The connection's `queue` key is optional: without it the worker polls the `queues` list.
 - Typed payloads: a handler may type its second parameter with an `SqsPayload` class; with `dead-letter-queues`
   configured, messages that cannot be built are moved to that queue without reaching the handler.
 
