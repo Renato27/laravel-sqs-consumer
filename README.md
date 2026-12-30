@@ -74,16 +74,24 @@ Add sqs-consumer connection to your config/queue.php, eg:
             'key'    => env('AWS_KEY', ''),
             'secret' => env('AWS_SECRET', ''),
             'prefix' => 'https://sqs.ea-northheast-1.amazonaws.com/123456/',
-            'queue'  => 'queue-sqs-name-example',
             'region' => 'ea-northheast-1',
         ],
         ...
 ```
 
-In your .env file, choose sqs-consumer as your new default queue connection:
+The queues to consume come from the `queues` list in `config/sqs-consumer.php`, each with its own handler.
+
+Keep your application's default queue connection as it is (do not set `QUEUE_CONNECTION=sqs-consumer`) and run a
+worker for this connection:
+
 ```
-QUEUE_CONNECTION=sqs-consumer
+php artisan queue:work sqs-consumer
 ```
+
+**Do not dispatch Laravel jobs, notifications or queued listeners to a `sqs-consumer` connection.** Every message is
+routed to the queue's handler and is never unserialized as a Laravel job. This is deliberate: third parties may
+write to these queues.
+
 ### Per-connection options
 
 Optional keys on a `sqs-consumer` connection in `config/queue.php`:
@@ -91,16 +99,42 @@ Optional keys on a `sqs-consumer` connection in `config/queue.php`:
 ```php
 'orders' => [
     'driver' => 'sqs-consumer',
-    // key, secret, prefix, queue, region ...
+    // key, secret, prefix, region ...
     'wait_time' => 20,             // long poll seconds (WaitTimeSeconds, 0-20)
     'visibility_timeout' => 900,   // seconds a received message stays hidden (0-43200)
     'queues' => ['orders.fifo'],   // overrides sqs-consumer.queues for this connection
+    'token' => env('AWS_SESSION_TOKEN'), // for temporary credentials
+    'suffix' => '-staging',        // appended to queue names (before .fifo)
+    'after_commit' => true,        // Laravel's after_commit option
 ],
 ```
 
+`token`, `suffix` and `after_commit` work as in Laravel's `sqs` driver. Leave `key` and `secret` empty to use the
+AWS default credential chain. With a `suffix`, handler keys may omit it: a queue configured as `orders` (URL `.../orders-staging`) uses the `orders`
+handler, and `orders.fifo` (URL `.../orders-staging.fifo`) uses the `orders.fifo` handler, unless a key with the suffixed
+name exists. Always use the unsuffixed name in `queue`, `queues` and `--queue`.
+
 Keep `visibility_timeout` above the worker's `--timeout`, or a slow message becomes visible again and is
-processed twice. With several queues on one connection, each empty queue can hold the worker for up to
-`wait_time` seconds before the next one is polled.
+processed twice.
+
+### Several queues and `--queue`
+
+The configured list is polled in rotation, so a busy queue cannot starve the others; its order is not a priority.
+Only the last queue polled in each pass waits `wait_time` seconds; the others are polled without waiting. The
+rotation position lives in the worker process, so `queue:work --once` and `queue:listen` always restart at the
+first queue.
+
+`queue:work sqs-consumer` polls the whole list. `queue:work sqs-consumer --queue=orders` polls only that queue, and
+`--queue=high,low` polls those two in priority order; each empty queue may then hold the worker for up to `wait_time`
+seconds.
+
+The connection's `queue` key is optional and only needed to consume a single queue without a list (empty
+`sqs-consumer.queues`, or `'queues' => []` on the connection). If you set it together with a list:
+
+- The list still wins. `--queue` with that same name also polls the list, because Laravel's worker sends that name when
+  `--queue` is omitted. Without a `queue` key, the same applies to the name `default`.
+- Use a single name. The worker splits `'a,b'` and asks for each name on its own, so only those queues are polled and
+  the list is not used.
 
 Run one `queue:work <connection>` per connection to consume queues in parallel. To let SQS move a
 message to its dead-letter queue after `maxReceiveCount`, run the worker with `--tries=0`, so Laravel
@@ -133,3 +167,75 @@ class ExempleJob extends Job
 }
 
 ```
+
+### Typed payloads
+
+A handler may type its second parameter with a class that implements `SqsPayload`. It then receives that object instead
+of the raw data.
+
+```php
+use Illuminate\Contracts\Queue\Job as LaravelJob;
+use Illuminate\Support\Facades\Validator;
+use Renatomaldonado\LaravelSqsConsume\Contracts\SqsPayload;
+
+class OrderPayload implements SqsPayload
+{
+    public function __construct(public int $id)
+    {
+    }
+
+    public static function fromPayload(mixed $data): static
+    {
+        $valid = Validator::make(['payload' => $data], [
+            'payload' => ['required', 'array'],
+            'payload.id' => ['required', 'integer'],
+        ])->validate();
+
+        return new static($valid['payload']['id']);
+    }
+}
+
+class OrderHandler
+{
+    public function handle(LaravelJob $job, OrderPayload $order)
+    {
+        // ...
+    }
+}
+```
+
+```php
+// config/sqs-consumer.php
+'handlers' => ['orders' => OrderHandler::class],
+'dead-letter-queues' => ['orders' => 'orders-dlq'], // queue name or full URL
+```
+
+The handler must be configured by its class name for the type to be detected.
+
+**What is invalid.** Anything `fromPayload` throws, including a `TypeError` from your constructor. A body that is not
+JSON reaches `fromPayload` as a string. Do not do I/O inside it: a database outage would send good messages to the
+dead-letter queue.
+
+**With a dead-letter queue**, an invalid message never reaches the handler: it is sent there with its original body and
+attributes, a warning is logged, and it is deleted from the source queue. The warning does not include the body, but it
+does include the exception thrown by `fromPayload`, so keep payload values out of exception messages. Failures inside the handler
+still follow Laravel's normal job flow.
+
+- The message gets a new `MessageId`; the original one is in the `OriginalMessageId` attribute (left out if the message
+  already has 100 attributes, the SQS limit).
+- If logging or the delete fails after the send, the message is delivered again and the dead-letter queue may get a
+  duplicate. If the send fails, the message is not deleted and returns after its visibility timeout.
+- `OriginalMessageId` counts toward the SQS message size limit. A message already at the limit cannot be sent and stays
+  in the source queue until that queue's redrive policy moves it or its retention period ends.
+- A FIFO source needs a FIFO dead-letter queue, and a standard source a standard one. The dead-letter queue must not be
+  the source queue.
+- The worker needs `sqs:SendMessage` on the dead-letter queue.
+- The connection `suffix` also applies to the dead-letter queue name.
+- Also set the same queue as the dead-letter queue in the source queue's redrive policy: AWS redrive
+  ([StartMessageMoveTask](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_StartMessageMoveTask.html))
+  only accepts queues configured as dead-letter queues of another SQS queue. When redriving these directly sent
+  messages, choose a custom destination: the AWS docs do not say whether "redrive to source" works for them.
+
+**Without a dead-letter queue**, the object is built when the job runs, so an invalid message is a normal job failure:
+with the worker's default `--tries=1` Laravel fails and deletes it; with `--tries=0` it is released and SQS's redrive
+policy applies. A handler's `failed()` method receives the raw data, not the object.
