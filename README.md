@@ -160,3 +160,73 @@ class ExempleJob extends Job
 }
 
 ```
+
+### Typed payloads
+
+A handler may type its second parameter with a class that implements `SqsPayload`. It then receives that object instead
+of the raw data.
+
+```php
+use Illuminate\Contracts\Queue\Job as LaravelJob;
+use Illuminate\Support\Facades\Validator;
+use Renatomaldonado\LaravelSqsConsume\Contracts\SqsPayload;
+
+class OrderPayload implements SqsPayload
+{
+    public function __construct(public int $id)
+    {
+    }
+
+    public static function fromPayload(mixed $data): static
+    {
+        $valid = Validator::make(['payload' => $data], [
+            'payload' => ['required', 'array'],
+            'payload.id' => ['required', 'integer'],
+        ])->validate();
+
+        return new static($valid['payload']['id']);
+    }
+}
+
+class OrderHandler
+{
+    public function handle(LaravelJob $job, OrderPayload $order)
+    {
+        // ...
+    }
+}
+```
+
+```php
+// config/sqs-consumer.php
+'handlers' => ['orders' => OrderHandler::class],
+'dead-letter-queues' => ['orders' => 'orders-dlq'], // queue name or full URL
+```
+
+The handler must be configured by its class name for the type to be detected.
+
+**What is invalid.** Anything `fromPayload` throws, including a `TypeError` from your constructor. A body that is not
+JSON reaches `fromPayload` as a string. Do not do I/O inside it: a database outage would send good messages to the
+dead-letter queue.
+
+**With a dead-letter queue**, an invalid message never reaches the handler: it is sent there with its original body and
+attributes, a warning is logged, and it is deleted from the source queue. The warning does not include the body, but it
+does include the exception thrown by `fromPayload`, so keep payload values out of exception messages. Failures inside the handler
+still follow Laravel's normal job flow.
+
+- The message gets a new `MessageId`; the original one is in the `OriginalMessageId` attribute (left out if the message
+  already has 100 attributes, the SQS limit).
+- If the delete fails after the send, the message is delivered again and the dead-letter queue may get a duplicate. If
+  the send fails, the message is not deleted and returns after its visibility timeout.
+- A FIFO source needs a FIFO dead-letter queue, and a standard source a standard one. The dead-letter queue must not be
+  the source queue.
+- The worker needs `sqs:SendMessage` on the dead-letter queue.
+- The connection `suffix` also applies to the dead-letter queue name.
+- Also set the same queue as the dead-letter queue in the source queue's redrive policy: AWS redrive
+  ([StartMessageMoveTask](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_StartMessageMoveTask.html))
+  only accepts queues configured as dead-letter queues of another SQS queue. When redriving these directly sent
+  messages, choose a custom destination: the AWS docs do not say whether "redrive to source" works for them.
+
+**Without a dead-letter queue**, the object is built when the job runs, so an invalid message is a normal job failure:
+with the worker's default `--tries=1` Laravel fails and deletes it; with `--tries=0` it is released and SQS's redrive
+policy applies. A handler's `failed()` method receives the raw data, not the object.

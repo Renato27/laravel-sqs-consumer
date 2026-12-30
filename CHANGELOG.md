@@ -30,6 +30,8 @@ Check these before upgrading:
 
 ### Added
 
+- Typed payloads: a handler may type its second parameter with an `SqsPayload` class; with `dead-letter-queues`
+  configured, messages that cannot be built are moved to that queue without reaching the handler.
 - Per-connection consumer options, all optional and backwards compatible:
   - `wait_time`: long polling (`WaitTimeSeconds`) instead of short polling.
   - `visibility_timeout`: how long a received message stays hidden (`VisibilityTimeout`), for handlers slower
