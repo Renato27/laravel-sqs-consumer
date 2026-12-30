@@ -4,7 +4,10 @@ namespace Renatomaldonado\LaravelSqsConsume\Executer;
 
 use Illuminate\Queue\Jobs\SqsJob;
 use Illuminate\Queue\SqsQueue;
+use InvalidArgumentException;
+use Renatomaldonado\LaravelSqsConsume\Attributes\SqsHandler;
 use Renatomaldonado\LaravelSqsConsume\Contracts\SqsPayload;
+use ReflectionClass;
 use ReflectionMethod;
 use ReflectionNamedType;
 use Throwable;
@@ -58,6 +61,9 @@ class QueueSqs extends SqsQueue
     /**
      * Pops from the requested queue, or rotates the configured list when the default queue is asked for.
      *
+     * The list is the connection's `queues`, else a non-empty `sqs-consumer.queues`, else the queues of all
+     * handlers when at least one is listed by class name.
+     *
      * The cursor moves before each receive so a throwing queue is not retried first, and once more after an idle
      * sweep. All polls of a sweep but the last send an explicit 0s wait, so an empty queue does not delay the ones
      * after it; omitting it would apply the queue's own ReceiveMessageWaitTimeSeconds.
@@ -67,11 +73,13 @@ class QueueSqs extends SqsQueue
      */
     public function pop($queue = null)
     {
-        $queues = $this->consumerOptions['queues'] ?? $this->container['config']->get('sqs-consumer.queues');
+        $handlers = $this->handlers();
+        $queues = $this->consumerOptions['queues']
+            ?? ($this->container['config']->get('sqs-consumer.queues') ?: $this->listedQueues($handlers));
         $waitTime = $this->consumerOptions['wait_time'] ?? null;
 
         if (empty($queues) || ($queue && $queue !== $this->default)) {
-            return $this->executeQueue($queue, $waitTime);
+            return $this->executeQueue($queue, $waitTime, $handlers);
         }
 
         $queues = array_values($queues);
@@ -81,7 +89,7 @@ class QueueSqs extends SqsQueue
             $name = $queues[$this->nextQueue % $count];
             $this->nextQueue = ($this->nextQueue + 1) % $count;
 
-            $job = $this->executeQueue($name, $poll === $count ? $waitTime : 0);
+            $job = $this->executeQueue($name, $poll === $count ? $waitTime : 0, $handlers);
 
             if (! is_null($job)) {
                 return $job;
@@ -124,15 +132,16 @@ class QueueSqs extends SqsQueue
      *
      * @param  string|null  $queue
      * @param  int|null  $waitTime
+     * @param  array  $handlers
      * @return \Illuminate\Contracts\Queue\Job|null
      */
-    private function executeQueue(?string $queue, ?int $waitTime)
+    private function executeQueue(?string $queue, ?int $waitTime, array $handlers)
     {
         $url = $this->getQueue($queue);
-        $class = $this->configuredFor('handlers', $url, $queue)
+        $class = $this->configuredFor($handlers, $url, $queue)
             ?? $this->container['config']->get('sqs-consumer.default-handler');
         $payloadType = $this->payloadType($class);
-        $deadLetterQueue = $payloadType ? $this->configuredFor('dead-letter-queues', $url, $queue) : null;
+        $deadLetterQueue = $payloadType ? $this->deadLetterQueue($class, $url, $queue) : null;
         $deadLetterUrl = $deadLetterQueue ? $this->getQueue($deadLetterQueue) : null;
 
         $request = array_filter([
@@ -179,17 +188,87 @@ class QueueSqs extends SqsQueue
     }
 
     /**
-     * Gets a queue's entry of a per-queue config map, by the URL name and then by the configured name.
+     * Maps each queue to its handler class, reading the queue of a class listed without a key from its attribute.
      *
-     * @param  string  $key
+     * @return array
+     *
+     * @throws \InvalidArgumentException
+     */
+    private function handlers()
+    {
+        $map = [];
+
+        foreach ($this->container['config']->get('sqs-consumer.handlers') ?? [] as $queue => $class) {
+            if (is_int($queue)) {
+                $queue = $this->handlerAttribute($class)?->queue
+                    ?? throw new InvalidArgumentException("SQS handler [{$class}] must be a class with the SqsHandler attribute.");
+            }
+
+            if (isset($map[$queue])) {
+                throw new InvalidArgumentException("Queue [{$queue}] has more than one SQS handler.");
+            }
+
+            $map[$queue] = $class;
+        }
+
+        return $map;
+    }
+
+    /**
+     * Gets every handled queue when at least one handler is listed by class name, and none otherwise.
+     *
+     * @param  array  $handlers
+     * @return array
+     */
+    private function listedQueues(array $handlers)
+    {
+        $configured = $this->container['config']->get('sqs-consumer.handlers') ?? [];
+
+        return array_filter(array_keys($configured), 'is_int') ? array_keys($handlers) : [];
+    }
+
+    /**
+     * Gets the SqsHandler attribute of a handler class, if it has one.
+     *
+     * @param  string|null  $class
+     * @return \Renatomaldonado\LaravelSqsConsume\Attributes\SqsHandler|null
+     */
+    private function handlerAttribute(?string $class)
+    {
+        if (! $class || ! class_exists($class)) {
+            return null;
+        }
+
+        $attribute = (new ReflectionClass($class))->getAttributes(SqsHandler::class)[0] ?? null;
+
+        return $attribute?->newInstance();
+    }
+
+    /**
+     * Gets a queue's dead-letter queue from the config, or else from the handler's attribute.
+     *
+     * @param  string|null  $class
      * @param  string  $url
      * @param  string|null  $queue
      * @return string|null
      */
-    private function configuredFor(string $key, string $url, ?string $queue)
+    private function deadLetterQueue(?string $class, string $url, ?string $queue)
     {
-        $map = $this->container['config']->get("sqs-consumer.$key");
+        $configured = $this->container['config']->get('sqs-consumer.dead-letter-queues') ?? [];
 
+        return $this->configuredFor($configured, $url, $queue) ?: $this->handlerAttribute($class)?->deadLetterQueue;
+    }
+
+    /**
+     * Gets a queue's entry of a per-queue map, by the URL name and then by the configured name.
+     *
+     * @param  array  $map
+     * @param  string  $url
+     * @param  string|null  $queue
+     * @return string|null
+     */
+    private function configuredFor(array $map, string $url, ?string $queue)
+    {
         return $map[basename($url)] ?? $map[basename($queue ?: $this->default)] ?? null;
     }
 
