@@ -129,6 +129,9 @@ only that queue. For priority, use `--queue=high,low`, with names that are not t
 empty queue may then hold the worker for up to `wait_time` seconds. To poll only the connection's own queue while a
 global list exists, set `'queues' => []` on the connection.
 
+Keep a single name in the connection's `queue` when you use a list. The worker splits a comma-separated value such as
+`'a,b'` and asks for each name on its own, so only those queues are polled and the list is not used.
+
 Run one `queue:work <connection>` per connection to consume queues in parallel. To let SQS move a
 message to its dead-letter queue after `maxReceiveCount`, run the worker with `--tries=0`, so Laravel
 never deletes a failing message itself.
@@ -216,8 +219,10 @@ still follow Laravel's normal job flow.
 
 - The message gets a new `MessageId`; the original one is in the `OriginalMessageId` attribute (left out if the message
   already has 100 attributes, the SQS limit).
-- If the delete fails after the send, the message is delivered again and the dead-letter queue may get a duplicate. If
-  the send fails, the message is not deleted and returns after its visibility timeout.
+- If logging or the delete fails after the send, the message is delivered again and the dead-letter queue may get a
+  duplicate. If the send fails, the message is not deleted and returns after its visibility timeout.
+- `OriginalMessageId` counts toward the SQS message size limit. A message already at the limit cannot be sent and stays
+  in the source queue until that queue's redrive policy moves it or its retention period ends.
 - A FIFO source needs a FIFO dead-letter queue, and a standard source a standard one. The dead-letter queue must not be
   the source queue.
 - The worker needs `sqs:SendMessage` on the dead-letter queue.
