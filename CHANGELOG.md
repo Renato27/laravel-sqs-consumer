@@ -7,9 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+Check these before upgrading:
+
+- The order of the `queues` list is no longer a strict priority: the queues are polled in rotation.
+- `--queue` used to be ignored when a list was configured and now takes effect: a worker started with, for example,
+  `--queue=default` polls only that queue (unless it is the connection's own `queue` value).
+- A connection whose `queue` value is comma-separated (`'a,b'`) no longer uses the `queues` list: the worker asks for
+  each name on its own.
+- `suffix` used to be ignored and now changes the queue URLs.
+- An empty `key`/`secret` is no longer used as static credentials; the AWS default credential chain applies.
+
 ### Fixed
+
+- `--queue` is honoured when a `queues` list is configured.
+- A busy queue no longer starves the ones listed after it. With several queues only the last poll of a pass long
+  polls.
+- The connection options `token`, `suffix`, `after_commit` and Laravel's credential providers are no longer dropped.
+- With a `suffix`, handlers keyed by the unsuffixed queue name are still found.
+- README no longer advises making `sqs-consumer` the default queue connection.
+
+### Added
+
+- The connection's `queue` key is optional: without it the worker polls the `queues` list.
+- Typed payloads: a handler may type its second parameter with an `SqsPayload` class; with `dead-letter-queues`
+  configured, messages that cannot be built are moved to that queue without reaching the handler.
+
+## [2.1.1] - 2026-11-26
+
+### Fixed
+
 - The after-job listener no longer makes Laravel build the service provider through the container: every processed job (sync, redis, ...) threw `BindingResolutionException` for `$app`. It is now a closure.
 - The listener only deletes jobs of connections using the `sqs-consumer` driver; jobs of other connections are left alone. The Lumen provider now shares this listener (it also honours released/deleted jobs).
+
+## [2.1.0] - 2026-11-26
+
+### Fixed
+
 - A message the handler released (`$job->release($delay)`) is no longer deleted by the after-job listener; it comes back after its delay. Already-deleted jobs are not deleted twice.
 
 ### Added

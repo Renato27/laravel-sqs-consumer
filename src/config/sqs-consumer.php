@@ -12,5 +12,10 @@ return [
         'queue-sqs-name-example-two' => 'your-job-two',
     ],
 
-    'default-handler' => 'job-default'
+    'default-handler' => 'job-default',
+
+    /**
+     * Where messages go when the handler's DTO cannot be built, e.g. 'queue-sqs-name-example' => 'queue-sqs-name-example-dlq'
+     */
+    'dead-letter-queues' => [],
 ];
