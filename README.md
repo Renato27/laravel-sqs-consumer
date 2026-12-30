@@ -80,10 +80,17 @@ Add sqs-consumer connection to your config/queue.php, eg:
         ...
 ```
 
-In your .env file, choose sqs-consumer as your new default queue connection:
+Keep your application's default queue connection as it is (do not set `QUEUE_CONNECTION=sqs-consumer`) and run a
+worker for this connection:
+
 ```
-QUEUE_CONNECTION=sqs-consumer
+php artisan queue:work sqs-consumer
 ```
+
+**Do not dispatch Laravel jobs, notifications or queued listeners to a `sqs-consumer` connection.** Every message is
+routed to the queue's handler and is never unserialized as a Laravel job. This is deliberate: third parties may
+write to these queues.
+
 ### Per-connection options
 
 Optional keys on a `sqs-consumer` connection in `config/queue.php`:
@@ -95,12 +102,32 @@ Optional keys on a `sqs-consumer` connection in `config/queue.php`:
     'wait_time' => 20,             // long poll seconds (WaitTimeSeconds, 0-20)
     'visibility_timeout' => 900,   // seconds a received message stays hidden (0-43200)
     'queues' => ['orders.fifo'],   // overrides sqs-consumer.queues for this connection
+    'token' => env('AWS_SESSION_TOKEN'), // for temporary credentials
+    'suffix' => '-staging',        // appended to queue names (before .fifo)
+    'after_commit' => true,        // Laravel's after_commit option
 ],
 ```
 
+`token`, `suffix` and `after_commit` work as in Laravel's `sqs` driver. Leave `key` and `secret` empty to use the
+AWS default credential chain. With a `suffix`, handler keys may omit it: a queue configured as `orders` (URL `.../orders-staging`) uses the `orders`
+handler, and `orders.fifo` (URL `.../orders-staging.fifo`) uses the `orders.fifo` handler, unless a key with the suffixed
+name exists. Always use the unsuffixed name in `queue`, `queues` and `--queue`.
+
 Keep `visibility_timeout` above the worker's `--timeout`, or a slow message becomes visible again and is
-processed twice. With several queues on one connection, each empty queue can hold the worker for up to
-`wait_time` seconds before the next one is polled.
+processed twice.
+
+### Several queues and `--queue`
+
+The configured list is polled in rotation, so a busy queue cannot starve the others; its order is not a priority.
+Only the last queue polled in each pass waits `wait_time` seconds; the others are polled without waiting. The
+rotation position lives in the worker process, so `queue:work --once` and `queue:listen` always restart at the
+first queue.
+
+The list is used when the worker asks for the connection's own `queue` value, which is what happens without
+`--queue`; passing that same value with `--queue` is indistinguishable from omitting the flag. Any other name polls
+only that queue. For priority, use `--queue=high,low`, with names that are not the connection's `queue` value; each
+empty queue may then hold the worker for up to `wait_time` seconds. To poll only the connection's own queue while a
+global list exists, set `'queues' => []` on the connection.
 
 Run one `queue:work <connection>` per connection to consume queues in parallel. To let SQS move a
 message to its dead-letter queue after `maxReceiveCount`, run the worker with `--tries=0`, so Laravel

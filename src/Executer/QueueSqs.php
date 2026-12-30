@@ -16,6 +16,13 @@ class QueueSqs extends SqsQueue
     protected $consumerOptions = [];
 
     /**
+     * Position in the configured list of the queue to poll next. It lives as long as the worker process.
+     *
+     * @var int
+     */
+    protected $nextQueue = 0;
+
+    /**
      * @param array $options
      * @return $this
      */
@@ -34,25 +41,42 @@ class QueueSqs extends SqsQueue
         return $this->consumerOptions;
     }
 
-     /**
-     * Pop the next job off of the queue.
+    /**
+     * Pops from the requested queue, or rotates the configured list when the default queue is asked for.
      *
-     * @param  string  $queue
+     * The cursor moves before each receive so a throwing queue is not retried first, and once more after an idle
+     * sweep. All polls of a sweep but the last send an explicit 0s wait, so an empty queue does not delay the ones
+     * after it; omitting it would apply the queue's own ReceiveMessageWaitTimeSeconds.
+     *
+     * @param  string|null  $queue
      * @return \Illuminate\Contracts\Queue\Job|null
      */
     public function pop($queue = null)
     {
         $queues = $this->consumerOptions['queues'] ?? $this->container['config']->get('sqs-consumer.queues');
+        $waitTime = $this->consumerOptions['wait_time'] ?? null;
 
-        if(empty($queues)) return $this->executeQueue($queue);
-
-        foreach ($queues as $queue) {
-            $message = $this->executeQueue($queue);
-
-            if(is_null($message)) continue;
-
-            return $message;
+        if (empty($queues) || ($queue && $queue !== $this->default)) {
+            return $this->executeQueue($queue, $waitTime);
         }
+
+        $queues = array_values($queues);
+        $count = count($queues);
+
+        for ($poll = 1; $poll <= $count; $poll++) {
+            $name = $queues[$this->nextQueue % $count];
+            $this->nextQueue = ($this->nextQueue + 1) % $count;
+
+            $job = $this->executeQueue($name, $poll === $count ? $waitTime : 0);
+
+            if (! is_null($job)) {
+                return $job;
+            }
+        }
+
+        $this->nextQueue = ($this->nextQueue + 1) % $count;
+
+        return null;
     }
 
     /**
@@ -78,33 +102,36 @@ class QueueSqs extends SqsQueue
     }
 
     /**
-     * Execute each queue
+     * Receives one message from a queue and wraps it in a job for that queue's handler.
      *
-     * @param string $queue
-     * @return void
+     * The handler is looked up by the URL name, then by the configured name, so a connection suffix keeps
+     * matching unsuffixed keys.
+     *
+     * @param  string|null  $queue
+     * @param  int|null  $waitTime
+     * @return \Illuminate\Contracts\Queue\Job|null
      */
-    private function executeQueue(?string $queue = null)
+    private function executeQueue(?string $queue, ?int $waitTime)
     {
-        $queue = $this->getQueue($queue);
+        $url = $this->getQueue($queue);
 
         $response = $this->sqs->receiveMessage(array_filter([
-            'QueueUrl' => $queue,
+            'QueueUrl' => $url,
             'AttributeNames' => ['ApproximateReceiveCount'],
-            'WaitTimeSeconds' => $this->consumerOptions['wait_time'] ?? null,
+            'WaitTimeSeconds' => $waitTime,
             'VisibilityTimeout' => $this->consumerOptions['visibility_timeout'] ?? null,
         ], fn ($value) => $value !== null));
 
         if (isset($response['Messages']) && count($response['Messages']) > 0) {
-            $queueId = explode('/', $queue);
-            $queueId = array_pop($queueId);
+            $handlers = $this->container['config']->get('sqs-consumer.handlers');
 
-            $class = (array_key_exists($queueId, $this->container['config']->get('sqs-consumer.handlers')))
-                ? $this->container['config']->get('sqs-consumer.handlers')[$queueId]
-                : $this->container['config']->get('sqs-consumer.default-handler');
+            $class = $handlers[basename($url)]
+                ?? $handlers[basename($queue ?: $this->default)]
+                ?? $this->container['config']->get('sqs-consumer.default-handler');
 
             $response = $this->modifyPayload($response['Messages'][0], $class);
 
-            return new SqsJob($this->container, $this->sqs, $response, $this->connectionName, $queue);
+            return new SqsJob($this->container, $this->sqs, $response, $this->connectionName, $url);
         }
 
         return null;
