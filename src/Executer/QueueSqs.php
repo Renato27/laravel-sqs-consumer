@@ -15,6 +15,11 @@ use Throwable;
 class QueueSqs extends SqsQueue
 {
     /**
+     * Sole key of a retry payload, holding the original message body as a string.
+     */
+    public const RETRY_BODY_KEY = 'sqs-consumer.raw-body';
+
+    /**
      * Invalid messages one poll may reject before giving control back, so the worker still sees quit and restart.
      */
     private const MAX_REJECTIONS_PER_POLL = 10;
@@ -99,6 +104,25 @@ class QueueSqs extends SqsQueue
         $this->nextQueue = ($this->nextQueue + 1) % $count;
 
         return null;
+    }
+
+    /**
+     * Sends a payload to the queue, unwrapping the retry marker so the original message body is what is sent.
+     *
+     * @param  string  $payload
+     * @param  string|null  $queue
+     * @param  array  $options
+     * @return mixed
+     */
+    public function pushRaw($payload, $queue = null, array $options = [])
+    {
+        $decoded = json_decode($payload, true);
+
+        if (is_array($decoded) && array_keys($decoded) === [self::RETRY_BODY_KEY] && is_string($decoded[self::RETRY_BODY_KEY])) {
+            $payload = $decoded[self::RETRY_BODY_KEY];
+        }
+
+        return parent::pushRaw($payload, $queue, $options);
     }
 
     /**
@@ -326,7 +350,7 @@ class QueueSqs extends SqsQueue
             'queue' => $url,
             'dead_letter_queue' => $deadLetterUrl,
             'message_id' => $message['MessageId'],
-            'exception' => $exception,
+            'exception' => get_class($exception) . ': ' . $exception->getMessage() . ' at ' . $exception->getFile() . ':' . $exception->getLine(),
         ]);
 
         $this->sqs->deleteMessage(['QueueUrl' => $url, 'ReceiptHandle' => $message['ReceiptHandle']]);
