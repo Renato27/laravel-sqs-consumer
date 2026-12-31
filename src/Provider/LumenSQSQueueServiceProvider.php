@@ -4,6 +4,8 @@ namespace Renatomaldonado\LaravelSqsConsume\Provider;
 
 use Renatomaldonado\LaravelSqsConsume\Executer\Connector;
 use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobRetryRequested;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\ServiceProvider;
 
@@ -17,6 +19,7 @@ class LumenSQSQueueServiceProvider extends ServiceProvider
     public function boot()
     {
         Queue::after(fn (JobProcessed $event) => LaravelSQSQueueServiceProvider::deleteProcessedJob($event));
+        Event::listen(JobRetryRequested::class, fn (JobRetryRequested $event) => LaravelSQSQueueServiceProvider::restoreRawBody($event));
     }
 
     /**

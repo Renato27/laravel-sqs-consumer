@@ -140,6 +140,18 @@ Run one `queue:work <connection>` per connection to consume queues in parallel. 
 message to its dead-letter queue after `maxReceiveCount`, run the worker with `--tries=0`, so Laravel
 never deletes a failing message itself.
 
+A released message counts as a new attempt. With the default `--tries=1`, `$job->release()` therefore fails on
+redelivery: Laravel deletes the message without calling the handler. Use `--tries=0` or a higher value in workers
+whose handlers release.
+
+### Retrying failed jobs
+
+`queue:retry` sends the original data back to the queue, and the handler receives it as it did the first time. Message
+attributes are not kept, and JSON is re-encoded, so the body may differ byte for byte.
+
+On a FIFO queue `queue:retry` does not work: Laravel sends no `MessageGroupId`, which SQS requires on a FIFO queue, so
+the send fails. The command stops there, and the failed job stays in `failed_jobs`.
+
 ### Receiving from SQS
 
 If a third-party application is creating custom-format JSON messages or any message, just add a handler in the config file and
@@ -217,9 +229,9 @@ JSON reaches `fromPayload` as a string. Do not do I/O inside it: a database outa
 dead-letter queue.
 
 **With a dead-letter queue**, an invalid message never reaches the handler: it is sent there with its original body and
-attributes, a warning is logged, and it is deleted from the source queue. The warning does not include the body, but it
-does include the exception thrown by `fromPayload`, so keep payload values out of exception messages. Failures inside the handler
-still follow Laravel's normal job flow.
+attributes, a warning is logged, and it is deleted from the source queue. The warning does not include the body or a
+stack trace, but its `exception` field has the class, message, file and line of what `fromPayload` threw, so keep
+payload values out of exception messages. Failures inside the handler still follow Laravel's normal job flow.
 
 - The message gets a new `MessageId`; the original one is in the `OriginalMessageId` attribute (left out if the message
   already has 100 attributes, the SQS limit).

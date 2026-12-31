@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.0.1] - 2026-12-31
+
+### Security
+
+- `queue:retry` could unserialize an object supplied in a message, because Laravel reads `data.command` of a failed
+  job's payload and `data` is the message body. A body with a `command` key could also make the command fail. All
+  versions up to 3.0.0 are affected. Upgrading also covers the failed jobs already stored.
+
+### Fixed
+
+- `queue:retry` sends the original data back to the queue instead of the internal `{job, data, uuid}` envelope.
+- The dead-letter warning no longer includes a stack trace, which could contain the start of a message body. Its
+  `exception` context is now a string with the class, message, file and line.
+
 ## [3.0.0] - 2026-12-30
 
 ### Changed

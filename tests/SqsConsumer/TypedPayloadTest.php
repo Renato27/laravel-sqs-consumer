@@ -326,15 +326,27 @@ class TypedPayloadTest extends TestCase
 
     public function testTheRejectionIsLoggedWithoutTheBody()
     {
-        $this->mockSqs([$this->message('{"secret":"do-not-log"}')]);
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        $this->mockSqs([$this->message('SECRET99 plain text body'), $this->message('{"secret":"do-not-log"}')]);
 
-        $this->queue()->pop();
+        try {
+            $this->queue()->pop();
+        } finally {
+            ini_set('zend.exception_ignore_args', $ignoreArgs);
+        }
 
-        [, $context, $text] = $this->calls[1];
+        $logs = array_values(array_filter($this->calls, fn ($call) => $call[0] === 'log'));
+        $this->assertCount(2, $logs);
 
-        $this->assertSame(['queue', 'dead_letter_queue', 'message_id', 'exception'], array_keys($context));
-        $this->assertSame(['/orders', '/orders-dlq', 'id-1'], array_slice(array_values($context), 0, 3));
-        $this->assertStringNotContainsString('do-not-log', $text . json_encode($context) . $context['exception']->getMessage());
+        foreach ($logs as [, $context, $text]) {
+            $this->assertSame(['queue', 'dead_letter_queue', 'message_id', 'exception'], array_keys($context));
+            $this->assertSame(['/orders', '/orders-dlq', 'id-1'], array_slice(array_values($context), 0, 3));
+
+            $written = $text . implode(' ', array_map('strval', $context));
+            $this->assertStringNotContainsString('do-not-log', $written);
+            $this->assertStringNotContainsString('SECRET99', $written);
+            $this->assertStringContainsString('InvalidArgumentException: Missing id. at ' . __FILE__ . ':', $context['exception']);
+        }
     }
 
     public function testTheWorkerStillDeadLettersAMessageReceivedTooManyTimes()
