@@ -7,6 +7,9 @@ return [
      */
     'queues' => ['queue-sqs-name-example', 'queue-sqs-name-example-two'],
 
+    /**
+     * Queue name => handler class, or just a class that carries the SqsHandler attribute
+     */
     'handlers' => [
         'queue-sqs-name-example' => 'your-job',
         'queue-sqs-name-example-two' => 'your-job-two',

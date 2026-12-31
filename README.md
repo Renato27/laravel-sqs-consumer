@@ -79,7 +79,8 @@ Add sqs-consumer connection to your config/queue.php, eg:
         ...
 ```
 
-The queues to consume come from the `queues` list in `config/sqs-consumer.php`, each with its own handler.
+The queues to consume come from the `queues` list in `config/sqs-consumer.php` or, when it is empty, from the
+handlers listed by class name (see below), each queue with its own handler.
 
 Keep your application's default queue connection as it is (do not set `QUEUE_CONNECTION=sqs-consumer`) and run a
 worker for this connection:
@@ -91,6 +92,37 @@ php artisan queue:work sqs-consumer
 **Do not dispatch Laravel jobs, notifications or queued listeners to a `sqs-consumer` connection.** Every message is
 routed to the queue's handler and is never unserialized as a Laravel job. This is deliberate: third parties may
 write to these queues.
+
+### Declaring the queue on the handler
+
+A handler may declare its queue with the `SqsHandler` attribute. List the class in `handlers` without a key and leave
+`queues` empty (the published file ships example names there, so empty it):
+
+```php
+use Renatomaldonado\LaravelSqsConsume\Attributes\SqsHandler;
+
+#[SqsHandler('orders', deadLetterQueue: 'orders-dlq')]
+class OrderHandler
+{
+    // handle() as usual
+}
+```
+
+```php
+// config/sqs-consumer.php
+'queues' => [],
+'handlers' => [OrderHandler::class, PaymentHandler::class],
+```
+
+- Entries with and without a key may be mixed. With `queues` empty and at least one class listed without a key, the
+  worker polls the queues of all entries. A non-empty `queues`, or `queues` on the connection, still wins.
+- Every connection without its own `queues` polls all of those queues. If you run one connection per queue, set
+  `queues` on each.
+- Classes are not discovered: list each one. A listed class without the attribute, or two entries for the same queue,
+  throw `InvalidArgumentException` when the worker polls; the worker reports it and keeps retrying without consuming.
+- The attribute takes a queue name, not a URL.
+- `deadLetterQueue` only acts when the handler has a [typed payload](#typed-payloads). An entry in
+  `dead-letter-queues` wins over it, and it also applies to a class configured with a key.
 
 ### Per-connection options
 
@@ -128,8 +160,9 @@ first queue.
 `--queue=high,low` polls those two in priority order; each empty queue may then hold the worker for up to `wait_time`
 seconds.
 
-The connection's `queue` key is optional and only needed to consume a single queue without a list (empty
-`sqs-consumer.queues`, or `'queues' => []` on the connection). If you set it together with a list:
+The connection's `queue` key is optional and only needed to consume a single queue without a list: either
+`'queues' => []` on the connection, or an empty `sqs-consumer.queues` with no handler listed by class name. If you set
+it together with a list:
 
 - The list still wins. `--queue` with that same name also polls the list, because Laravel's worker sends that name when
   `--queue` is omitted. Without a `queue` key, the same applies to the name `default`.
@@ -251,3 +284,30 @@ payload values out of exception messages. Failures inside the handler still foll
 **Without a dead-letter queue**, the object is built when the job runs, so an invalid message is a normal job failure:
 with the worker's default `--tries=1` Laravel fails and deletes it; with `--tries=0` it is released and SQS's redrive
 policy applies. A handler's `failed()` method receives the raw data, not the object.
+
+## Testing
+
+`SqsConsumer::fake()` replaces the SQS service of a connection with an in-memory one, so the real worker and handlers
+run without network access or AWS credentials. With `OrderHandler` declared for `orders` with the dead-letter queue
+`orders-dlq`, and a [typed payload](#typed-payloads) that requires `id`:
+
+```php
+use Renatomaldonado\LaravelSqsConsume\Testing\SqsConsumer;
+
+$sqs = SqsConsumer::fake(['orders' => ['{"id":7}', '{"invalid":true}']]);
+$this->artisan('queue:work', ['connection' => 'sqs-consumer', '--stop-when-empty' => true]);
+$sqs->assertDeleted('orders', 2);
+$sqs->assertSentTo('orders-dlq', 1);
+```
+
+- Call `fake()` after configuring the connection and before anything resolves it; otherwise it throws `LogicException`.
+  For another connection, pass its name as the second argument.
+- Bodies are raw strings, and queue names are written without the `suffix`. Each message is delivered once: a released
+  message is not delivered again.
+- `assertDeleted` also counts jobs Laravel deleted because they failed (the default `--tries=1`), so it does not prove
+  the handler succeeded.
+- The connection's credentials are not used. Commands the package does not use throw.
+- Do not assign the result of `$this->artisan()`, or the command only runs when the variable is destroyed.
+- On Laravel 10 to 12 the worker sleeps 3 seconds before stopping; add `'--sleep' => 0` to skip it.
+- The worker also stops at its `--memory` limit (128 MB by default), which counts the whole test process, and after a
+  poll that rejected 10 invalid messages in a row and found nothing else.
